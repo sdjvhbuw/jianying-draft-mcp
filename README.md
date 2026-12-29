@@ -115,6 +115,45 @@ AI：（调用 jianying_set_clip_transform / jianying_set_segment_audio / jianyi
 | `jianying_search_effects` / `jianying_list_catalog` / `jianying_add_effect_from_template` / `jianying_add_adjust` / `jianying_add_filter` / `jianying_add_transition` / `jianying_add_video_effect` / `jianying_add_effect_from_template` | 按名称操作的便捷工具 |
 </details>
 
+## 省 token：compact 工具模式
+
+47 个工具的 schema 会一次性注入模型上下文，实测约 **7,000 tokens**，而且每一轮对话都要重复带上。
+工具用得少的时候，这笔固定开销很不划算。
+
+设置环境变量 `JY_TOOL_MODE=compact` 后，服务器只注册 **3 个元工具**，
+其余 47 个工具从「上下文里的 schema」降级成「一次工具调用的返回值」：
+
+| 元工具 | 作用 |
+|---|---|
+| `list_tools` | 列出全部工具名 + 一行摘要（支持 `keyword` 过滤） |
+| `describe_tool` | 取单个工具的完整 description 与 inputSchema |
+| `call_tool` | `{"name": "...", "arguments": {...}}`，参数原样转发 |
+
+实测注入成本（`initialize` + `tools/list`）：
+
+| 模式 | 注册工具数 | ~tokens |
+|---|---|---|
+| `full`（默认，行为不变） | 47 | 7,024 |
+| `compact` | 3 | 286（另有 79 tokens 的 `instructions` 提醒模型先查再用） |
+
+```json
+{
+  "mcpServers": {
+    "jianying": {
+      "command": "/path/to/python",
+      "args": ["/path/to/jianying-draft-mcp/server/jianying_mcp_server.py"],
+      "env": { "PYTHONIOENCODING": "utf-8", "JY_TOOL_MODE": "compact" }
+    }
+  }
+}
+```
+
+`compact` 下直接用真名（如 `jianying_list_drafts`）调用依然有效，服务端会转发；
+工具名写错时，报错里会带上「先调 `list_tools`」的提示，模型能自己纠正。
+
+> 同样的思路适用于任何工具数量多的 MCP 服务器：把工具清单变成一次调用的结果，
+> 而不是每轮都塞进上下文。
+
 ## 快速开始
 
 ```bash
@@ -234,6 +273,7 @@ by reading and writing the draft JSON the app itself produces.
 - Transports: **stdio** and **HTTP/SSE** bridge
 - Tested against JianYing Pro **4.3.1**; encrypted 6.x drafts are read-only
 - No DRM circumvention, no paid-feature bypass, not affiliated with ByteDance/CapCut
+- Optional **compact tool mode** (`JY_TOOL_MODE=compact`): 3 meta-tools instead of 47, saves ~6,700 context tokens per turn
 
 ```bash
 python verify.py                       # self-check
