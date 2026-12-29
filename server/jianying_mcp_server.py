@@ -2477,6 +2477,80 @@ def set_raw_field(name: str, fields: dict, target: str = "segment",
             "note": "通用写入，不校验语义；回滚用返回的旧值再写一次"}
 
 
+# --------------------------------------------------------------------------
+# 紧凑工具模式 (compact tool mode)
+# JY_TOOL_MODE=compact 时只注册 3 个元工具：list_tools / describe_tool / call_tool。
+# 其余工具的 schema 不再进入客户端上下文，改由模型按需读取后通过 call_tool 执行。
+# 默认 full —— 与未启用该特性时行为完全一致。
+# --------------------------------------------------------------------------
+TOOL_MODE = (os.environ.get("JY_TOOL_MODE") or "full").strip().lower()
+
+META_TOOLS = [
+    {"name": "list_tools",
+     "description": "列出全部工具的轻量目录（工具名 + 一句话摘要 + 必填参数）。紧凑模式下发现工具的唯一入口。",
+     "inputSchema": {"type": "object", "properties": {
+         "keyword": {"type": "string", "description": "可选：按子串过滤工具名或描述"}}, "required": []}},
+    {"name": "describe_tool",
+     "description": "返回某个工具的完整 description 与 inputSchema（参数名/类型/必填项），供随后 call_tool 使用。",
+     "inputSchema": {"type": "object", "properties": {
+         "name": {"type": "string", "description": "工具名，取自 list_tools"}}, "required": ["name"]}},
+    {"name": "call_tool",
+     "description": "按名字执行工具：name 为工具名，arguments 为符合该工具 inputSchema 的对象。",
+     "inputSchema": {"type": "object", "properties": {
+         "name": {"type": "string", "description": "工具名"},
+         "arguments": {"type": "object", "description": "工具参数，按 describe_tool 返回的 schema 填写"}},
+         "required": ["name"]}},
+]
+
+META_NAMES = {t["name"] for t in META_TOOLS}
+
+DISCOVERY_HINT = (
+    "本服务器运行在 compact 工具模式：只有 list_tools / describe_tool / call_tool 三个工具已注册。"
+    "需要其它能力时先 list_tools 查工具名，再 describe_tool 查参数，最后 call_tool 执行。"
+    "不要凭空猜测工具名或参数。"
+) if TOOL_MODE == "compact" else ""
+
+
+def _tools_index() -> dict:
+    return {t["name"]: t for t in TOOLS}
+
+
+def list_tools_impl(keyword: str = None) -> dict:
+    kw = (keyword or "").strip().lower()
+    items = []
+    for t in TOOLS:
+        desc = t.get("description") or ""
+        if kw and kw not in t["name"].lower() and kw not in desc.lower():
+            continue
+        items.append({"name": t["name"],
+                      "summary": desc.split("。")[0],
+                      "required": (t.get("inputSchema") or {}).get("required", [])})
+    return {"mode": TOOL_MODE, "total": len(TOOLS), "matched": len(items), "tools": items}
+
+
+def describe_tool_impl(name: str) -> dict:
+    t = _tools_index().get(name)
+    if t is None:
+        raise ValueError(f"未知工具: {name}（先调 list_tools 获取工具名）")
+    return t
+
+
+def dispatch(name: str, args: dict):
+    """统一入口：元工具走发现流程，其余走原有 call_tool 分发。"""
+    if name in META_NAMES:
+        if name == "list_tools":
+            return list_tools_impl((args or {}).get("keyword"))
+        if name == "describe_tool":
+            return describe_tool_impl((args or {})["name"])
+        inner = (args or {}).get("name")
+        if inner not in _tools_index():
+            raise ValueError(f"未知工具: {inner}（先调 list_tools 获取工具名）")
+        return call_tool(inner, (args or {}).get("arguments") or {})
+    if name in _tools_index():
+        return call_tool(name, args or {})
+    raise ValueError(f"未知工具: {name}（先调 list_tools 获取工具名）")
+
+
 def call_tool(name: str, args: dict):
     if name == "jianying_locate":
         return locate()
@@ -2715,10 +2789,13 @@ def handle(msg: dict):
     if method is None:
         return
     if method == "initialize":
-        _send({"jsonrpc": "2.0", "id": mid, "result": {
+        result = {
             "protocolVersion": (msg.get("params") or {}).get("protocolVersion", PROTOCOL_VERSION),
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}}})
+            "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}}
+        if DISCOVERY_HINT:
+            result["instructions"] = DISCOVERY_HINT
+        _send({"jsonrpc": "2.0", "id": mid, "result": result})
         return
     if method == "notifications/initialized":
         return
@@ -2727,13 +2804,14 @@ def handle(msg: dict):
             _send({"jsonrpc": "2.0", "id": mid, "result": {}})
         return
     if method == "tools/list":
-        _send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
+        _send({"jsonrpc": "2.0", "id": mid,
+               "result": {"tools": META_TOOLS if TOOL_MODE == "compact" else TOOLS}})
         return
     if method == "tools/call":
         params = msg.get("params") or {}
         tname = params.get("name")
         try:
-            result = call_tool(tname, params.get("arguments") or {})
+            result = dispatch(tname, params.get("arguments") or {})
             _send({"jsonrpc": "2.0", "id": mid, "result": _tool_result(result)})
         except Exception as ex:
             _send({"jsonrpc": "2.0", "id": mid, "result": {
